@@ -44,3 +44,16 @@ parlant-data/
 # But still ignore any __pycache__ inside helpers/data
 helpers/data/**/__pycache__/
 gpt-oss-120b*
+
+# Local virtual environments
+.venv-dashboard/
+
+# Local training data and generated files
+local_training/
+
+# Logs
+*.log
+
+# Backup files
+*.backup
+*.cap3_backup

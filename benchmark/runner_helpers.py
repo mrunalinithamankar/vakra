@@ -13,19 +13,19 @@ from benchmark.utils import _extract_tool_response_values
 CAPABILITY_PATHS = {
     1: os.environ.get(
         "CAPABILITY_1_DIR",
-        str(Path(__file__).parent.parent / "data" / "test" / "capability_1_bi_apis"),
+        str(Path(__file__).parent.parent / "data" / "train" / "capability_1_bi_apis"),
     ),
     2: os.environ.get(
         "CAPABILITY_2_DIR",
-        str(Path(__file__).parent.parent / "data" / "test" / "capability_2_dashboard_apis"),
+        str(Path(__file__).parent.parent / "data" / "train" / "capability_2_dashboard_apis"),
     ),
     3: os.environ.get(
         "CAPABILITY_3_DIR",
-        str(Path(__file__).parent.parent / "data" / "test" / "capability_3_multihop_reasoning"),
+        str(Path(__file__).parent.parent / "data" / "train" / "capability_3_multihop_reasoning"),
     ),
     4: os.environ.get(
         "CAPABILITY_4_DIR",
-        str(Path(__file__).parent.parent / "data" / "test" / "capability_4_multiturn"),
+        str(Path(__file__).parent.parent / "data" / "train" / "capability_4_multiturn"),
     ),
 }
 

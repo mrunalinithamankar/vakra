@@ -319,6 +319,11 @@ async def run_benchmark_for_domain(
                     result.status = "error"
                     result.error = f"{type(e).__name__} "+str(e)
                     tlog(f"    Status: error | {type(e).__name__}: {str(e)[:200]}")
+                    cause = e.__cause__
+                    if cause is not None:
+                        tlog(f"    API cause: {repr(cause)}")
+                        tlog(f"    API error body: {repr(getattr(cause, 'body', None))}")
+                        tlog(f"    API response text: {getattr(getattr(cause, 'response', None), 'text', None)}")
                     tlog(f"    Traceback: {traceback.format_exc()}")
 
                 result.duration_s = time.perf_counter() - start_time

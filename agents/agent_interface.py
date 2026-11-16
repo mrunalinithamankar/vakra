@@ -182,11 +182,18 @@ IMPORTANT - Tool Result Handles:
 - Example: After filter_data returns {{"handle": "filtered_superhero_1", ...}}
   Call: sort_data(data_label="filtered_superhero_1", key_name="age", ...)
 - Always use handles to reference previous results in tool chains
+- AGGREGATION TOOL FORMAT: When calling aggregate_data, pass data_label, key_name, and aggregation_operation as top-level arguments. Use the exact names key_name and aggregation_operation, never key, operation, args, or kwargs. Example: aggregate_data(data_label='filtered_zip_2', key_name='zip_data_households', aggregation_operation='sum').
+- TOOL CALL FORMAT: Pass every tool argument directly as a top-level JSON field. Never wrap arguments inside "config", "args", or "kwargs".
+- For example, call filter_data with {{"data_label": "retrieved_zip_1", "key_name": "county_county", "value": "Arecibo", "condition": "equal_to"}}. Do NOT call it with {{"config": {{"args": [...]}}}}.
+- Always include every required argument from the tool schema, especially "data_label".
 - Make at most a single tool call per iteration. Once you have the information necessary to answer the query, return the answer with no additional tool calls.
+- If a filter returns zero records, do not immediately conclude that no matching data exists. First retry the same text equality filter using uppercase and lowercase versions of the value, keeping the column and condition unchanged. If those fail, inspect the column name and filter condition. For text equality filters, try an appropriate uppercase or lowercase variant when justified. Do not invent values or report a total from an empty result.
 - If you receive an error from the tool, reason over why your previous action resulted in that error and make the appropriate fix.
 
 INITIAL DATA:
 - The initial dataset for this task is available as handle: "{self._initial_data_handle}"{initial_data_info}
+- You MUST make a tool call before giving any final answer. Begin by inspecting or processing the initial dataset using its handle.
+- Do not ask the user for column names. Use the available dataset tools to discover the columns and perform the calculation.
 - Start by using this handle in your first tool call
         """
 

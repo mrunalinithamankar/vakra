@@ -122,10 +122,10 @@ class MCPToolWrapper:
         """
         # 1. Convert schema (CRITICAL: This ensures LLM can see parameters)
         args_schema = None
-        if hasattr(mcp_tool, 'inputSchema') and mcp_tool.inputSchema:
+        if hasattr(mcp_tool, 'input_schema') and mcp_tool.input_schema:
             args_schema = self._convert_json_schema_to_pydantic(
                 mcp_tool.name,
-                mcp_tool.inputSchema
+                mcp_tool.input_schema
             )
 
         # 2. Sanitize name if needed

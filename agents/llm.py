@@ -383,6 +383,20 @@ def create_llm(
                 "an OpenAI model."
             )
 
+        from langchain_openai.chat_models import base as chat_base
+
+        if not getattr(chat_base, "_tamu_content_patch_applied", False):
+            original_convert = chat_base._convert_message_to_dict
+
+            def convert_message_for_tamu(message):
+                result = original_convert(message)
+                if result.get("role") == "assistant" and result.get("content") is None:
+                    result["content"] = ""
+                return result
+
+            chat_base._convert_message_to_dict = convert_message_for_tamu
+            chat_base._tamu_content_patch_applied = True
+
         return ChatOpenAI(
             model=model or "gpt-4.1",
             temperature=temperature,
