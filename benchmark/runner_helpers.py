@@ -95,6 +95,7 @@ class BenchmarkResult:
     context: Optional[List[dict]] = None
     tool_calls: List[Dict] = field(default_factory=list)
     trajectory: List[Dict] = field(default_factory=list)  # Agent trajectory
+    diagnostics: List[Dict] = field(default_factory=list)
     turn_id: int = 0
     status: str = "pending"
     error: str = ""
@@ -297,6 +298,7 @@ def save_results_ground_truth(
                 "status": r.status,
                 "error": r.error,
                 "duration_s": r.duration_s,
+                "diagnostics": r.diagnostics,
                 "output": [
                     {
                         "turn_id": r.turn_id,

@@ -1,0 +1,5 @@
+services:
+  capability_1_bi_apis:
+    volumes:
+      - ./data/capability1_local_split:/app/data/capability1_local_split:ro
+      - ./environment/m3/python_tools:/app/environment/m3/python_tools:ro

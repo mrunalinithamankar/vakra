@@ -1,5 +1,7 @@
 import logging
 import os
+from functools import cached_property
+from urllib.parse import urlparse
 
 from langchain_core.language_models.chat_models import BaseChatModel
 import asyncio
@@ -48,9 +50,12 @@ class RITSChatModel(BaseChatModel):
     api_key: str
     temperature: float = 0.0
     bound_tools: Optional[List[Dict[str, Any]]] = Field(default=None)
+    benchmark_budget: Any = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def _ping_endpoint(self) -> "RITSChatModel":
+        if self.benchmark_budget is not None:
+            return self
         url = f"{self.base_url}/{self.model_name}/ping"
         headers = {"RITS_API_KEY": self.api_key}
         try:
@@ -162,7 +167,8 @@ class RITSChatModel(BaseChatModel):
         #             await asyncio.sleep(2 ** attempt)
         #         data = resp.json()
 
-        async with httpx.AsyncClient() as client:
+        transport = self.benchmark_budget.async_transport() if self.benchmark_budget else None
+        async with httpx.AsyncClient(transport=transport) as client:
             resp = await client.post(
                 url,
                 headers=headers,
@@ -260,11 +266,18 @@ class RITSChatModel(BaseChatModel):
         )
 
 
+def create_budgeted_llm(budget, **kwargs):
+    llm = create_llm(request_budget=budget, **kwargs)
+    object.__setattr__(llm, "_benchmark_request_budget", budget)
+    return llm
+
+
 def create_llm(
     provider: str = "ollama",
     model: Optional[str] = None,
     api_key: Optional[str] = None,
     temperature: float = 0,
+    request_budget=None,
     **kwargs,
 ) -> BaseChatModel:
     """Create LLM instance based on provider.
@@ -282,6 +295,8 @@ def create_llm(
     Returns:
         LangChain BaseChatModel instance
     """
+    if request_budget is not None and provider in {"litellm", "watsonx"}:
+        raise ValueError(f"{provider} has no verified request-budget transport for benchmark runs.")
     if provider == "watsonx":
         kwargs.setdefault("project_id", os.environ.get("WATSONX_PROJECT_ID"))
         kwargs.setdefault("space_id", os.environ.get("WATSONX_SPACE_ID"))
@@ -312,6 +327,7 @@ def create_llm(
             base_url=base_url,
             api_key=rits_api_key,
             temperature=temperature,
+            benchmark_budget=request_budget,
         )
 
     elif provider == "ollama":
@@ -338,11 +354,16 @@ def create_llm(
         print("  To start Ollama: ollama serve")
         print(f"  To pull model: ollama pull {model_name}\n")
 
+        budget_clients = {
+            "sync_client_kwargs": {"transport": request_budget.sync_transport()},
+            "async_client_kwargs": {"transport": request_budget.async_transport()},
+        } if request_budget is not None else {}
         return ChatOllama(
             model=model_name,
             base_url=base_url,
             temperature=temperature,
             num_ctx=65536,
+            **budget_clients,
         )
 
     elif provider == "anthropic":
@@ -361,10 +382,28 @@ def create_llm(
                 "an Anthropic model."
             )
 
+        if request_budget is not None:
+            class BudgetedChatAnthropic(ChatAnthropic):
+                @cached_property
+                def _client(self):
+                    import anthropic
+                    return anthropic.Anthropic(
+                        **self._client_params, http_client=httpx.Client(transport=request_budget.sync_transport()),
+                    )
+
+                @cached_property
+                def _async_client(self):
+                    import anthropic
+                    return anthropic.AsyncAnthropic(
+                        **self._client_params,
+                        http_client=httpx.AsyncClient(transport=request_budget.async_transport()),
+                    )
+            ChatAnthropic = BudgetedChatAnthropic
         return ChatAnthropic(
             model=model or "claude-3-5-sonnet-20241022",
             temperature=temperature,
             api_key=resolved_key,
+            **({"max_retries": 0} if request_budget is not None else {}),
         )
 
     elif provider == "openai":
@@ -383,10 +422,29 @@ def create_llm(
                 "an OpenAI model."
             )
 
-        return ChatOpenAI(
+        base_url = os.environ.get("OPENAI_BASE_URL", "")
+        chat_model = ChatOpenAI
+        if urlparse(base_url).hostname == "chat-api.tamu.ai":
+            class TamuChatOpenAI(ChatOpenAI):
+                def _get_request_payload(self, input_, **kwargs):
+                    payload = super()._get_request_payload(input_, **kwargs)
+                    # TAMU requires string or list content even on tool-call-only turns.
+                    for message in payload.get("messages", []):
+                        if message.get("tool_calls") and message.get("content") is None:
+                            message["content"] = ""
+                    return payload
+
+            chat_model = TamuChatOpenAI
+
+        return chat_model(
             model=model or "gpt-4.1",
             temperature=temperature,
             api_key=resolved_key,
+            **({
+                "max_retries": 0,
+                "http_client": httpx.Client(transport=request_budget.sync_transport()),
+                "http_async_client": httpx.AsyncClient(transport=request_budget.async_transport()),
+            } if request_budget is not None else {}),
         )
 
     elif provider == "litellm":

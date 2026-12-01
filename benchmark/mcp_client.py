@@ -108,6 +108,13 @@ async def create_client_and_connect(
             exec_env = {"MCP_DOMAIN": domain} if domain else {}
             if cfg.container_env:
                 exec_env.update(cfg.container_env)
+            if exec_env.get("CAPABILITY_ID") == "1":
+                owner = os.environ.get("VAKRA_MCP_WORKER_OWNER")
+                if owner:
+                    exec_env["VAKRA_MCP_WORKER_OWNER"] = owner
+                mapping = os.environ.get("MCP_TOOL_UNIVERSE_MAPPING")
+                if mapping:
+                    exec_env["MCP_TOOL_UNIVERSE_MAPPING"] = mapping
             env_args = []
             for k, v in exec_env.items():
                 env_args += ["-e", f"{k}={v}"]

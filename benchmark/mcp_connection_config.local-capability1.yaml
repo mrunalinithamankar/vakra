@@ -1,0 +1,9 @@
+tasks:
+  1:
+    mode: stdio
+    command: python
+    args:
+      - -m
+      - environment.m3.python_tools.mcp
+      - --server-type
+      - router

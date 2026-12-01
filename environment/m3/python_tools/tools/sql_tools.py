@@ -1,5 +1,9 @@
 
+from array import array
 from collections import defaultdict
+from collections.abc import Sequence
+import sqlite3
+from time import monotonic
 import logging
 import math
 import os
@@ -116,6 +120,197 @@ def data_join(data_a: pd.DataFrame, data_b: pd.DataFrame, left_column_name: str,
     return joined_df
 
 
+def _read_join_columns(cursor, query):
+    """Read bounded batches without overlapping a full row buffer and DataFrame."""
+    cursor.execute(query)
+    names = [column[0] for column in cursor.description]
+    columns = [[] for _ in names]
+    kinds = [set() for _ in names]
+    text_pool = [{} for _ in names]
+    while rows := cursor.fetchmany(8192):
+        for values, detected, pool, batch in zip(columns, kinds, text_pool, zip(*rows), strict=True):
+            detected.update(map(type, batch))
+            if str in detected:
+                for value in batch:
+                    if isinstance(value, str):
+                        existing = pool.get(value)
+                        if existing is not None:
+                            value = existing
+                        elif len(pool) < 4096 and len(value) <= 4096:
+                            pool[value] = value
+                    values.append(value)
+            else:
+                values.extend(batch)
+    return _typed_columns(names, columns, kinds)
+
+
+def _read_packed_join(cursor, query):
+    """Represent repeated cells with 32-bit codes, preserving the original join scan."""
+    cursor.execute(query)
+    names = [column[0] for column in cursor.description]
+    values = [[] for _ in names]
+    codes = [array("I") for _ in names]
+    indexes = [defaultdict(dict) for _ in names]
+    started = monotonic()
+    while rows := cursor.fetchmany(8192):
+        for pool, positions, index, batch in zip(values, codes, indexes, zip(*rows), strict=True):
+            for value in batch:
+                by_type = index[type(value)]
+                code = by_type.get(value)
+                if code is None:
+                    code = len(pool)
+                    by_type[value] = code
+                    pool.append(value)
+                positions.append(code)
+    kinds = [set(index) for index in indexes]
+    indexes.clear()
+    result = _typed_columns(names, values, kinds)
+    packed = {name: JoinedColumn(result[name], positions)
+              for name, positions in zip(names, codes, strict=True)}
+    result.update(packed)
+    logger.info("Packed join prepared %d rows in %.2fs", len(codes[0]), monotonic() - started)
+    return result
+
+
+def _typed_columns(names, columns, kinds):
+    dtypes = {}
+    result = {}
+    for name, values, detected in zip(names, columns, kinds, strict=True):
+        numeric = detected - {type(None)}
+        if numeric == {int} and type(None) not in detected:
+            dtype = "int64"
+        elif numeric == {float} and type(None) not in detected:
+            dtype = "float64"
+        elif numeric and numeric <= {int, float}:
+            # Match pandas' full-column promotion for numeric SQL NULLs and
+            # mixed integers/floats, including values in earlier batches.
+            for i, value in enumerate(values):
+                if type(value) is not float:
+                    values[i] = float("nan") if value is None else float(value)
+            dtype = "float64"
+        else:
+            dtype = "object"
+        result[name] = values
+        dtypes[name] = dtype
+    result[DTYPE_METADATA_KEY] = dtypes
+    return result
+
+
+PACKED_JOIN_MIN_ROWS = 8_000_000
+INDEXED_JOIN_MIN_ROWS = 500_000
+INDEXED_JOIN_MAX_SOURCE_ROWS = 250_000
+
+
+class JoinedColumn(Sequence):
+    """A column whose repeated join cells refer to shared source values."""
+
+    def __init__(self, values, positions):
+        self.values = values
+        self.positions = positions
+
+    def __len__(self):
+        return len(self.positions)
+
+    def _cell(self, position):
+        value = self.values[position]
+        # The eager loader gives each promoted SQL NULL its own NaN object.
+        # Preserve the existing distinct behavior, including these NaN values.
+        return float("nan") if type(value) is float and math.isnan(value) else value
+
+    def __iter__(self):
+        return map(self._cell, self.positions)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self._cell(position) for position in self.positions[index]]
+        return self._cell(self.positions[index])
+
+
+def take_joined_rows(data, indices):
+    positions = {}
+    result = {}
+    for name, column in data.items():
+        if isinstance(column, JoinedColumn):
+            key = id(column.positions)
+            if key not in positions:
+                positions[key] = array("I", (column.positions[i] for i in indices))
+            result[name] = JoinedColumn(column.values, positions[key])
+        elif name == DTYPE_METADATA_KEY:
+            result[name] = column.copy()
+        else:
+            result[name] = [column[i] for i in indices]
+    return result
+
+
+def _read_indexed_join(cursor, source, tables, table_columns, full_query):
+    """Index wide many-to-many joins while retaining the normal scan order."""
+    widths = [len(columns) for columns in table_columns.values()]
+    if len(tables) != 2 or sum(widths) < 48 or max(widths) > 100:
+        return None
+    aliases = list(tables)
+    identity = []
+    references = []
+    for alias in aliases:
+        declared = {name.casefold() for name in table_columns[alias]}
+        rowid = next((key for key in ("rowid", "_rowid_", "oid") if key not in declared), None)
+        if rowid is None:
+            return None
+        identity.append(f'"{alias}".{rowid}')
+        # Keep the eager query's covering-index payload and scan order. SQLite
+        # records these column references when planning but never evaluates ELSE.
+        qualified = ", ".join(f'"{alias}"."{name}"' for name in table_columns[alias])
+        references.append(f"CASE WHEN 1 THEN {identity[-1]} ELSE coalesce({qualified}, NULL) END")
+    query = f'SELECT {", ".join(references)} FROM {source}'
+    try:
+        full_plan = cursor.execute("EXPLAIN QUERY PLAN " + full_query).fetchall()
+        index_plan = cursor.execute("EXPLAIN QUERY PLAN " + query).fetchall()
+        if [row[3] for row in full_plan] != [row[3] for row in index_plan]:
+            return None
+    except sqlite3.OperationalError:
+        return None
+    if cursor.execute(f"SELECT count(*) FROM ({query} LIMIT ?)", (INDEXED_JOIN_MIN_ROWS + 1,)).fetchone()[0] <= INDEXED_JOIN_MIN_ROWS:
+        return None
+
+    started = monotonic()
+    sources = []
+    remaining = INDEXED_JOIN_MAX_SOURCE_ROWS
+    for alias, key in zip(aliases, identity, strict=True):
+        table = tables[alias]
+        columns_sql = ", ".join(f'"{alias}"."{name}"' for name in table_columns[alias])
+        rows = {}
+        cursor.execute(f'SELECT {key}, {columns_sql} FROM "{table["original_table_name"]}" AS "{alias}"')
+        for row_id, *values in cursor:
+            remaining -= 1
+            if row_id is None or remaining < 0:
+                return None
+            rows[row_id] = values
+        sources.append(rows)
+    logger.info("Wide join source rows loaded: %s in %.2fs", [len(rows) for rows in sources], monotonic() - started)
+
+    offsets = [{}, {}]
+    positions = [array("I"), array("I")]
+    for pair in cursor.execute(query):
+        for ids, target, row_id in zip(offsets, positions, pair, strict=True):
+            target.append(ids.setdefault(row_id, len(ids)))
+    logger.info("Wide join row positions indexed: %d in %.2fs", len(positions[0]), monotonic() - started)
+
+    result = {}
+    metadata = {}
+    for alias, rows, ids, target in zip(aliases, sources, offsets, positions, strict=True):
+        prefix = tables[alias]["modified_table_name"]
+        names = [f"{prefix}_{make_safe(name)}" for name in table_columns[alias]]
+        columns = [[] for _ in names]
+        for row_id in ids:
+            for column, value in zip(columns, rows[row_id], strict=True):
+                column.append(value)
+        typed = _typed_columns(names, columns, [set(map(type, column)) for column in columns])
+        metadata.update(typed.pop(DTYPE_METADATA_KEY))
+        result.update({name: JoinedColumn(column, target) for name, column in typed.items()})
+    result[DTYPE_METADATA_KEY] = metadata
+    logger.info("Wide join column types prepared in %.2fs", monotonic() - started)
+    return result
+
+
 def initialize_active_data(condition_sequence: list, alias_to_table_dict: dict, database_path: str) -> dict:
     """
     Initializes active data based on the provided condition sequence, alias-to-table mapping, and database path.
@@ -205,11 +400,17 @@ def initialize_active_data(condition_sequence: list, alias_to_table_dict: dict, 
             )
             joined_aliases.add(left_alias)
 
-    query = f'SELECT {", ".join(select_parts)} FROM {from_clause} {" ".join(join_clauses)}'
-    df = pd.read_sql_query(query, connection)
-    database_close_connection(connection)
-
-    return preserve_dtypes_in_dict(df)
+    source = f'{from_clause} {" ".join(join_clauses)}'
+    query = f'SELECT {", ".join(select_parts)} FROM {source}'
+    try:
+        compact = _read_indexed_join(cursor, source, alias_to_table_dict, table_columns, query)
+        if compact is not None:
+            return compact
+        large = cursor.execute(f"SELECT count(*) FROM (SELECT 1 FROM {source} LIMIT ?)",
+                               (PACKED_JOIN_MIN_ROWS + 1,)).fetchone()[0] > PACKED_JOIN_MIN_ROWS
+        return _read_packed_join(cursor, query) if large else _read_join_columns(cursor, query)
+    finally:
+        database_close_connection(connection)
 
 
 def set_query_specific_columns_and_descriptions(join_sequence: list, alias_dict: dict, database_path: str, table_descriptions: dict) -> list[dict]:

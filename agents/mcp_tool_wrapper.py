@@ -7,13 +7,131 @@ see complete tool parameter definitions.
 """
 
 import asyncio
+import json
 import re
+import struct
+import sys
 import time
 from typing import Any, Callable, Dict, List, Optional
 
 from langchain_core.tools import StructuredTool
 from mcp import ClientSession
 from pydantic import BaseModel, Field, create_model
+from environment.m3.python_tools.mcp.bi_plan import BIPlan, PLAN_FCN
+
+
+MAX_EXPORT_ARTIFACT_BYTES = 96 * 1024 * 1024
+LIST_POINTER_BYTES = struct.calcsize("P")
+MAX_IN_MEMORY_EXPORT_PAGE_BYTES = 64 * 1024 * 1024
+
+
+def _artifact_size(value):
+    size = sys.getsizeof(value)
+    if isinstance(value, list):
+        return size + sum(map(_artifact_size, value))
+    if isinstance(value, dict):
+        return size + sum(_artifact_size(key) + _artifact_size(item) for key, item in value.items())
+    return size
+
+
+class BIPlanningStalled(RuntimeError):
+    pass
+
+
+class BIPlanProgress:
+    def __init__(self, limit=6):
+        self.limit = limit
+        self.plans = set()
+        self.outcomes = set()
+        self.stagnant = 0
+        self.source_fields = None
+
+    def start(self, arguments):
+        try:
+            request = BIPlan.model_validate(arguments, extra="forbid")
+        except ValueError as error:
+            raise BIPlanningStalled(f"Invalid typed BI plan ({error.error_count()} schema violations).") from None
+        if self.source_fields is not None:
+            named = {*request.project, *(predicate.column for predicate in request.filters)}
+            if request.rank:
+                named.update(filter(None, (request.rank.column, request.rank.entity_key, request.rank.related_date)))
+            if request.group:
+                named.update(filter(None, (request.group.by, request.group.measure, request.group.compare_column)))
+            if request.related:
+                named.add(request.related.column)
+            if named - self.source_fields:
+                raise BIPlanningStalled("Typed BI plan references fields outside the active MCP schema.")
+        plan = request.model_dump()
+        plan["filters"] = sorted(plan["filters"], key=lambda clause: json.dumps(clause, sort_keys=True))
+        signature = json.dumps(plan, sort_keys=True)
+        if signature in self.plans:
+            raise BIPlanningStalled("Repeated BI plan on the same source and predicates.")
+        if len(self.plans) >= self.limit:
+            raise BIPlanningStalled(f"BI planning attempt limit reached ({self.limit}).")
+        self.plans.add(signature)
+
+    def finish(self, raw):
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            payload = raw
+        if isinstance(payload, dict):
+            evidence = {key: payload[key] for key in ("project", "values", "preview", "num_records", "value", "error")
+                        if key in payload}
+            if "list_handle" in payload:
+                # Two large lists with the same preview are not necessarily equivalent.
+                return
+        else:
+            evidence = payload
+        signature = json.dumps(evidence, sort_keys=True)
+        self.stagnant = self.stagnant + 1 if signature in self.outcomes else 0
+        self.outcomes.add(signature)
+        if self.stagnant >= 2:
+            raise BIPlanningStalled("Repeated BI plan outcomes without new execution evidence.")
+
+
+class BIOperationProgress:
+    """Detect equivalent model tool actions, including repeated filter paths."""
+
+    def __init__(self):
+        self.paths = {}
+        self.exhausted = set()
+        self.repeats = set()
+
+    def signature(self, name, arguments):
+        handle = arguments.get("data_label")
+        if not isinstance(handle, str):
+            return None
+        semantic = {key: value for key, value in arguments.items() if key != "data_label"}
+        root, predicates = self.paths.get(handle, (handle, frozenset()))
+        if name == "filter_data" or name.startswith("select_data_"):
+            condition = semantic.pop("condition", name.removeprefix("select_data_"))
+            semantic["condition"] = condition
+            signature = json.dumps(semantic, sort_keys=True)
+            return root, predicates | {signature}, "filter"
+        return root, predicates, name, json.dumps(semantic, sort_keys=True)
+
+    def start(self, name, arguments):
+        signature = self.signature(name, arguments)
+        if signature is not None and signature in self.exhausted:
+            if signature in self.repeats:
+                raise BIPlanningStalled(f"Repeated equivalent {name} operation on the same BI source.")
+            # A single retry can legitimately repair an incomplete result.
+            self.repeats.add(signature)
+        return signature
+
+    def finish(self, signature, raw):
+        if signature is None:
+            return
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            return
+        if isinstance(payload, dict) and "error" in payload:
+            return
+        self.exhausted.add(signature)
+        if len(signature) == 3 and isinstance(payload, dict) and isinstance(payload.get("handle"), str):
+            self.paths[payload["handle"]] = signature[:2]
 
 
 class MCPToolWrapper:
@@ -93,6 +211,9 @@ class MCPToolWrapper:
         self.capability_id = capability_id
         self.domain = domain
         self._tools_cache: Optional[List[StructuredTool]] = None
+        self.diagnostic_callback = None
+        self.plan_progress = None
+        self.operation_progress = None
 
     async def get_tools(self) -> List[StructuredTool]:
         """Fetch tools from MCP server and convert to LangChain tools.
@@ -123,9 +244,15 @@ class MCPToolWrapper:
         # 1. Convert schema (CRITICAL: This ensures LLM can see parameters)
         args_schema = None
         if hasattr(mcp_tool, 'inputSchema') and mcp_tool.inputSchema:
-            args_schema = self._convert_json_schema_to_pydantic(
-                mcp_tool.name,
-                mcp_tool.inputSchema
+            input_schema = mcp_tool.inputSchema
+            if mcp_tool.name == "export_list":
+                # Pagination is managed by the client; the model submits one export call.
+                input_schema = {
+                    **input_schema,
+                    "properties": {"list_handle": input_schema["properties"]["list_handle"]},
+                }
+            args_schema = input_schema if mcp_tool.name == "execute_bi_plan" else (
+                self._convert_json_schema_to_pydantic(mcp_tool.name, input_schema)
             )
 
         # 2. Sanitize name if needed
@@ -144,6 +271,7 @@ class MCPToolWrapper:
             func=sync_func,
             coroutine=async_func,
             args_schema=args_schema,  # CRITICAL: Preserves schema for LLM!
+            response_format="content_and_artifact" if mcp_tool.name == "export_list" else "content",
         )
 
     def _convert_json_schema_to_pydantic(
@@ -297,13 +425,15 @@ class MCPToolWrapper:
         Returns:
             Async callable that executes the tool
         """
-        async def tool_func(**kwargs) -> str:
+        async def tool_func(**kwargs):
             # Start profiling timer if enabled
             if self.enable_profiling:
                 t0 = time.perf_counter()
 
             # Call MCP tool
-            result = await self.session.call_tool(mcp_tool.name, kwargs)
+            if mcp_tool.name == "export_list":
+                return await self._export_list(kwargs["list_handle"])
+            result = await self._call_mcp(mcp_tool.name, kwargs)
 
             # Handle profiling
             if self.enable_profiling:
@@ -327,6 +457,91 @@ class MCPToolWrapper:
 
         return tool_func
 
+    async def _call_mcp(self, name, arguments):
+        diagnostic = self.diagnostic_callback
+        if diagnostic is None:
+            if self.plan_progress is None and self.operation_progress is None:
+                return await self.session.call_tool(name, arguments)
+            def diagnostic(event):
+                pass
+        start = time.perf_counter()
+        call_id = time.monotonic_ns()
+        diagnostic({"phase": "start", "channel": "mcp", "call_id": call_id,
+                    "tool": name, "arguments": arguments})
+        status, preview = "cancelled", None
+        try:
+            progress = self.plan_progress if name == PLAN_FCN else None
+            if progress is not None:
+                progress.start(arguments)
+            semantic = self.operation_progress
+            signature = semantic.start(name, arguments) if semantic is not None else None
+            result = await self.session.call_tool(name, arguments)
+            status = "error" if getattr(result, "isError", False) else "completed"
+            if result.content:
+                preview = (getattr(result.content[0], "text", "") or "")[:1200]
+                if preview.startswith(("Input validation error:", '{"error":')):
+                    status = "rejected"
+                if progress is not None:
+                    progress.finish(result.content[0].text)
+                if semantic is not None and status == "completed":
+                    semantic.finish(signature, result.content[0].text)
+            return result
+        except BIPlanningStalled as error:
+            status, preview = "blocked", str(error)
+            raise
+        except Exception as error:
+            status, preview = "error", str(error)[:1200]
+            raise
+        finally:
+            diagnostic({"phase": "finish", "channel": "mcp", "call_id": call_id,
+                        "tool": name, "status": status, "result_preview": preview,
+                        "duration_s": time.perf_counter() - start})
+
+    async def _export_list(self, handle: str):
+        values = []
+        total = None
+        encoded_bytes = 0
+        artifact_bytes = 0
+        while total is None or len(values) < total:
+            offset = len(values)
+            result = await self._call_mcp("export_list", {"list_handle": handle, "offset": offset})
+            if result.isError or not result.content:
+                return "List export failed while reading the stored result.", None
+            try:
+                raw = result.content[0].text
+                encoded_bytes += len(raw.encode())
+                if encoded_bytes > MAX_IN_MEMORY_EXPORT_PAGE_BYTES:
+                    return "List export exceeds the in-memory byte limit.", None
+                page = json.loads(raw)
+            except (AttributeError, TypeError, json.JSONDecodeError):
+                return "List export failed: invalid page.", None
+            if isinstance(page, list) and offset == 0:
+                # Compatibility with MCP servers that return a single array.
+                if _artifact_size(page) > MAX_EXPORT_ARTIFACT_BYTES:
+                    return "List export exceeds the artifact memory limit.", None
+                return f"Exported {len(page)} values as the final answer.", page
+            if not isinstance(page, dict):
+                return "List export failed: invalid page.", None
+            count, chunk = page.get("num_records"), page.get("values")
+            if (
+                page.get("list_handle") != handle or page.get("offset") != offset
+                or type(count) is not int or count < 0
+                or (total is not None and count != total)
+                or not isinstance(chunk, list) or offset + len(chunk) > count
+                or (not chunk and offset < count)
+            ):
+                return "List export failed: inconsistent result count or page offset.", None
+            # Reject impossible totals before accumulating pages and account
+            # for the actual Python representation as each page arrives.
+            if count * LIST_POINTER_BYTES > MAX_EXPORT_ARTIFACT_BYTES:
+                return "List export exceeds the artifact memory limit.", None
+            artifact_bytes += _artifact_size(chunk)
+            if artifact_bytes > MAX_EXPORT_ARTIFACT_BYTES:
+                return "List export exceeds the artifact memory limit.", None
+            total = count
+            values.extend(chunk)
+        return f"Exported {len(values)} values as the final answer.", values
+
     def _create_tool_function_sync(self, async_func: Callable) -> Callable:
         """Create sync wrapper for async tool function.
 
@@ -336,7 +551,7 @@ class MCPToolWrapper:
         Returns:
             Sync callable that uses asyncio.run()
         """
-        def sync_wrapper(**kwargs) -> str:
+        def sync_wrapper(**kwargs):
             return asyncio.run(async_func(**kwargs))
 
         return sync_wrapper

@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -363,6 +364,10 @@ def main() -> int:
     ensure_parent(eval_log)
 
     env = os.environ.copy()
+    if not args.run_only_evaluator:
+        with tempfile.NamedTemporaryFile(prefix="model-budget-", suffix=".jsonl", dir=output_dir,
+                                         delete=False) as ledger:
+            env["VAKRA_MODEL_BUDGET_LEDGER"] = ledger.name
     current_pythonpath = env.get("PYTHONPATH")
     repo_pythonpath = str(vakra_root)
     env["PYTHONPATH"] = (

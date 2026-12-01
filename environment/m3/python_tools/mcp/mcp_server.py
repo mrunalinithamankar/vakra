@@ -4,9 +4,12 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import yaml
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional, TypedDict
+from contextlib import closing
+from typing import Any, Dict, NotRequired, Optional, TypedDict
+from uuid import uuid4
 import pathlib
 
 from mcp.server import Server
@@ -18,6 +21,7 @@ from pydantic import BaseModel, Field
 from ..tools.pydantic_wrapper import PeekInput
 from ..tools.pydantic_models import GetterInput
 from ..tools.dtype_utils import DTYPE_METADATA_KEY
+from ..tools.sql_tools import JoinedColumn
 from ..tools.tool_registry import (
     INITIALIZE_ACTIVE_DATA,
     PEEK_FCN,
@@ -28,10 +32,25 @@ from ..tools.tool_registry import (
 )
 
 from .config import MCPServerConfig
+from .bi_plan import BIPlan, BIPlanExecutor, DeferredSelectionJoin, PLAN_FCN
 
 logger = logging.getLogger(__name__)
 
 GET_DATA_FCN = "get_data"
+BOOK_CATALOG_FCN = "get_book_catalog_entry"
+INNINGS_EXTRAS_FCN = "compute_average_innings_extras"
+INNINGS_EXTRAS_SQL = """
+WITH played AS (
+    SELECT DISTINCT Match_Id FROM Ball_by_Ball WHERE Innings_No = ?
+), totals AS (
+    SELECT Match_Id, SUM(Extra_Runs) AS runs
+    FROM Extra_Runs WHERE Innings_No = ? GROUP BY Match_Id
+)
+SELECT COUNT(*), COUNT(totals.Match_Id), SUM(COALESCE(runs, 0)), AVG(COALESCE(runs, 0))
+FROM played LEFT JOIN totals USING (Match_Id)
+"""
+EXPORT_LIST_FCN = "export_list"
+LIST_ARGUMENTS = {"select_unique_values": "unique_array", "truncate": "truncate_array"}
 
 _DATA_FIELD_RENAMES = {"data": "data_label", "data_1": "data_label_1", "data_2": "data_label_2"}
 _DATA_LABEL_RENAMES = {"data_label": "data", "data_label_1": "data_1", "data_label_2": "data_2"}
@@ -45,8 +64,13 @@ class KeyDetail(TypedDict):
 
 class DataPeek(TypedDict):
     handle: str  # Use this string to reference the stored data in subsequent tool calls
-    num_records: int
+    num_records: int | None
     key_details: list[KeyDetail]
+    suggested_filter_value: NotRequired[str]
+    values: NotRequired[dict[str, list[Any]]]
+    category_lookups: NotRequired[dict[str, dict]]
+    related_lookups: NotRequired[dict[str, dict]]
+    deferred: NotRequired[bool]
 
 
 class GetDataInput(BaseModel):
@@ -57,6 +81,20 @@ class GetDataInput(BaseModel):
         "If provided and different from current universe, the server will reload "
         "active_data for the specified universe before returning it."
     )
+    defer_join: bool = Field(False, description="Request a schema-only source for an exact native BI lookup.")
+
+
+class BookCatalogInput(BaseModel):
+    book_id: int = Field(ge=1, le=2**63 - 1)
+
+
+class ExportListInput(BaseModel):
+    list_handle: str = Field(description="Handle returned by a list-producing tool.")
+    offset: int = Field(default=0, ge=0)
+
+
+class InningsExtrasInput(BaseModel):
+    innings: int = Field(ge=1, le=2**63 - 1, description="Innings number to aggregate across matches.")
 
 
 class LiveMCPServer(ABC):
@@ -76,9 +114,11 @@ class LiveMCPServer(ABC):
         # Log the database being used
         logger.info(f"Initializing MCP Server with database: {config.database_path}")
 
-        # Resolve path to mcp_tool_universe_id_mapping.yaml in project root
         project_root = pathlib.Path(__file__).parent.parent.parent.parent.parent
-        self.universe_configuration_file = str(project_root / "environment" / "configs" / "mcp_tool_universe_id_mapping.yaml")
+        default_mapping = project_root / "environment" / "configs" / "mcp_tool_universe_id_mapping.yaml"
+        self.universe_configuration_file = os.environ.get("MCP_TOOL_UNIVERSE_MAPPING", str(default_mapping))
+        self._local_books_catalog = config.domain == "books" and bool(os.environ.get("MCP_TOOL_UNIVERSE_MAPPING"))
+        self._local_split = bool(os.environ.get("MCP_TOOL_UNIVERSE_MAPPING"))
 
         # Load ALL tool configs at startup
         with open(self.universe_configuration_file) as f:
@@ -107,15 +147,16 @@ class LiveMCPServer(ABC):
         # Server-side handle store: avoids passing large data over MCP
         self._handle_store: dict[str, Any] = {}
         self._handle_counter: dict[str, int] = {}
+        self._handle_provenance: dict[str, dict] = {}
 
         # Initialize toolbox (subclass-specific)
         self._initialize_toolbox()
 
-        # Load initial universe
-        self._load_tool_universe(self.tool_universe_id)
-
         # Build tool metadata
         self._build_tool_metadata()
+
+        # Load initial universe so dynamic tools can register their metadata.
+        self._load_tool_universe(self.tool_universe_id)
 
         # Register handlers
         self._register_handlers()
@@ -272,6 +313,7 @@ class LiveMCPServer(ABC):
         """Clear handle store on universe switch so stale handles can't be used."""
         self._handle_store.clear()
         self._handle_counter.clear()
+        self._handle_provenance.clear()
 
     # ------------------------------------------------------------------
 
@@ -282,6 +324,7 @@ class LiveMCPServer(ABC):
 
         # Invalidate all handles from the previous universe
         self._clear_handles()
+        self.active_data = None
 
         self.tool_universe_id = universe_id
         self.tool_config = self.all_tool_configs[universe_id]["init_args"]
@@ -307,7 +350,7 @@ class LiveMCPServer(ABC):
         # Get number of entries from first data column (with type checking)
         if nkeys > 0:
             first_value = self.active_data[valid_keys[0]]
-            nentries = len(first_value) if isinstance(first_value, (list, tuple)) else 0
+            nentries = len(first_value) if isinstance(first_value, (list, tuple, JoinedColumn)) else 0
         else:
             nentries = 0
 
@@ -343,6 +386,17 @@ class LiveMCPServer(ABC):
     def _register_handlers(self) -> None:
         """Register MCP protocol handlers."""
 
+        def supports_list_export():
+            universe = self.all_tool_configs[self.tool_universe_id]
+            return self._local_split and universe.get("server_type") == "selection"
+
+        def supports_innings_extras():
+            return (
+                self.config.domain == "soccer_2016"
+                and supports_list_export()
+                and {"Match_Id", "Innings_No", "Extra_Runs"} <= (self.active_data or {}).keys()
+            )
+
         @self.server.list_tools()
         async def list_tools() -> list[Tool]:
             tools = []
@@ -366,6 +420,21 @@ class LiveMCPServer(ABC):
                 if input_model:
                     # Get the input schema
                     input_schema = self._rename_schema_fields(input_model.model_json_schema())
+                    if supports_list_export() and name in LIST_ARGUMENTS:
+                        field = LIST_ARGUMENTS[name]
+                        input_schema["properties"][field] = {
+                            "anyOf": [
+                                input_schema["properties"][field],
+                                {"type": "string"},
+                            ],
+                            "description": "Pass the list handle from a prior tool result or a literal list.",
+                        }
+                    if name == "retrieve_data":
+                        input_schema["properties"]["include_all_values"] = {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Include the complete result when it fits the MCP response size limit.",
+                        }
 
                     # DEBUG LOGGING: Capture schema for retrieve_data
                     if name == "retrieve_data":
@@ -386,24 +455,150 @@ class LiveMCPServer(ABC):
                         )
                     )
 
-            # Add get_data tool
+            # Keep the published schema unchanged outside local split runs.
+            get_data_schema = GetDataInput.model_json_schema()
+            if not self._local_split:
+                get_data_schema["properties"].pop("defer_join")
             tools.append(
                 Tool(
                     name=GET_DATA_FCN,
                     description=self.tool_docstrings[GET_DATA_FCN],
-                    inputSchema=GetDataInput.model_json_schema()
+                    inputSchema=get_data_schema,
                 )
             )
+            if self._local_books_catalog:
+                tools.append(Tool(
+                    name=BOOK_CATALOG_FCN,
+                    description="Look up a catalog book by exact ID, including books with no orders.",
+                    inputSchema=BookCatalogInput.model_json_schema(),
+                ))
+            if supports_list_export():
+                tools.append(Tool(
+                    name=EXPORT_LIST_FCN,
+                    description="Return a complete list as the final answer, preserving the stored order.",
+                    inputSchema=ExportListInput.model_json_schema(),
+                ))
+            if self._local_split:
+                if not supports_list_export():
+                    tools.append(Tool(name=EXPORT_LIST_FCN, description="Export a complete BI plan list by handle.",
+                                      inputSchema=ExportListInput.model_json_schema()))
+                tools.append(Tool(
+                    name=PLAN_FCN,
+                    description=(
+                        "Execute a verified BI plan from the initial table handle. Supply all predicates together. "
+                        "On a foreign-key column use category with the requested label instead of guessing a code. "
+                        "Rank full ISO dates with chronological=true. Set entity_key and related_date to retain "
+                        "the same entity when choosing its earliest related record. For top-k use rank.limit and project "
+                        "actual output fields. Use related to project attributes through the selected relationship ID. "
+                        "For grouped comparisons use group.reduce=difference with two labels "
+                        "and include_zero when all population groups must count. Large results use a list handle."
+                    ),
+                    inputSchema=BIPlan.model_json_schema(),
+                ))
+            if supports_innings_extras():
+                tools.append(Tool(
+                    name=INNINGS_EXTRAS_FCN,
+                    description="Average total extras per match for an innings, including played matches with zero extras.",
+                    inputSchema=InningsExtrasInput.model_json_schema(),
+                ))
 
             return tools
 
         @self.server.call_tool()
         async def call_tool(name: str, arguments: dict[str, Any]):
             logger.info("call_tool: %s", name)
+            if name == PLAN_FCN and self._local_split:
+                request = BIPlan(**arguments)
+                table = self._handle_store.get(request.data_label)
+                if isinstance(table, DeferredSelectionJoin):
+                    result = table.execute(request)
+                elif isinstance(table, dict):
+                    executor = BIPlanExecutor(
+                        self.config.database_path, self.tool_config["alias_to_table_dict"], self.config.domain,
+                    )
+                    result = executor.execute(request, table)
+                else:
+                    raise ValueError("A BI plan requires a current table handle.")
+                result["ancestry"] = []
+                current = request.data_label
+                while current in self._handle_provenance:
+                    source = self._handle_provenance[current]
+                    result["ancestry"].append(source)
+                    current = source["parent"]
+                result["ancestry"].reverse()
+                if "values" in result:
+                    values = result["values"]
+                    result["num_records"] = len(values)
+                    if len(values) > 50 or len(json.dumps(values)) > 8192:
+                        result.pop("values")
+                        result["list_handle"] = self._store_handle(name, values)
+                        if len(json.dumps(values[:3])) <= 1024:
+                            result["preview"] = values[:3]
+                return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
+            if name == INNINGS_EXTRAS_FCN and supports_innings_extras():
+                innings = InningsExtrasInput(**arguments).innings
+                database_uri = pathlib.Path(self.config.database_path).resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(database_uri, uri=True)) as connection:
+                    matches, with_extras, total, average = connection.execute(
+                        INNINGS_EXTRAS_SQL, (innings, innings)
+                    ).fetchone()
+                payload = {"matches": matches, "matches_with_extras": with_extras,
+                           "total_extras": total, "average_extras": average}
+                return [TextContent(type="text", text=json.dumps(payload))]
+            if name == EXPORT_LIST_FCN and self._local_split:
+                request = ExportListInput(**arguments)
+                values = self._handle_store.get(request.list_handle)
+                if not isinstance(values, list):
+                    raise ValueError("Pass a valid list handle from the current universe.")
+                if request.offset > len(values):
+                    raise ValueError("List export offset is past the end of the result.")
+                page = []
+                size = 0
+                for value in values[request.offset:request.offset + 5000]:
+                    size += len(json.dumps(value, ensure_ascii=False).encode("utf-8")) + 2
+                    if page and size > 256 * 1024:
+                        break
+                    page.append(value)
+                return [TextContent(type="text", text=json.dumps({
+                    "list_handle": request.list_handle,
+                    "offset": request.offset,
+                    "num_records": len(values),
+                    "values": page,
+                }, ensure_ascii=False))]
+            if name == BOOK_CATALOG_FCN and self._local_books_catalog:
+                book = BookCatalogInput(**arguments)
+                database_uri = pathlib.Path(self.config.database_path).resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(database_uri, uri=True)) as connection:
+                    row = connection.execute(
+                        "SELECT isbn13 FROM book WHERE book_id = ?", (book.book_id,)
+                    ).fetchone()
+                entry = {"book_id": book.book_id, "isbn13": row[0]} if row else None
+                return [TextContent(type="text", text=json.dumps({"book": entry}))]
             # Handle get_data tool with optional universe switching
             if name == GET_DATA_FCN:
                 # Parse input with optional tool_universe_id
                 input_data = GetDataInput(**arguments)
+                if input_data.defer_join and self._local_split:
+                    uid = input_data.tool_universe_id or self.tool_universe_id
+                    if uid not in self.domain_universe_ids:
+                        raise ValueError("Deferred BI lookup requires a universe in the current domain.")
+                    universe = self.all_tool_configs[uid]
+                    if universe.get("server_type") == "selection":
+                        config = universe["init_args"]
+                        try:
+                            source = DeferredSelectionJoin(
+                                self.config.database_path,
+                                config["alias_to_table_dict"],
+                                config["condition_sequence"],
+                            )
+                        except ValueError as error:
+                            logger.info("Using regular BI loading for %s: %s", uid, error)
+                        else:
+                            handle = f"deferred_{uuid4().hex}"
+                            self._handle_store[handle] = source
+                            return [TextContent(type="text", text=json.dumps({
+                                "handle": handle, "num_records": None, "key_details": source.schema, "deferred": True,
+                            }))]
 
                 # If tool_universe_id is provided, switch to that universe first
                 if input_data.tool_universe_id is not None:
@@ -422,7 +617,7 @@ class LiveMCPServer(ABC):
                                 return [TextContent(type="text", text=json.dumps({"error": error_msg}))]
 
                             # Only switch if different from current
-                            if universe_id != self.tool_universe_id:
+                            if universe_id != self.tool_universe_id or self.active_data is None:
                                 logger.info(f"Switching from '{self.tool_universe_id}' to '{universe_id}'")
                                 self._load_tool_universe(universe_id)
                             else:
@@ -436,6 +631,14 @@ class LiveMCPServer(ABC):
                 # Store active_data server-side; return compact peek over MCP
                 handle = self._store_handle(GET_DATA_FCN, self.active_data)
                 peek = self._make_data_peek(handle, self.active_data)
+                if self._local_split:
+                    executor = BIPlanExecutor(self.config.database_path, self.tool_config["alias_to_table_dict"], self.config.domain)
+                    lookups = executor.category_metadata(self.active_data.keys())
+                    if lookups:
+                        peek["category_lookups"] = lookups
+                    related = executor.related_metadata(self.active_data.keys())
+                    if related:
+                        peek["related_lookups"] = related
                 return [TextContent(type="text", text=json.dumps(peek))]
 
             # Handle standard tools
@@ -445,12 +648,23 @@ class LiveMCPServer(ABC):
 
             # Resolve any handle references in arguments to actual data dicts
             resolved_arguments = self._resolve_handles(arguments)
+            if any(isinstance(value, DeferredSelectionJoin) for value in resolved_arguments.values()):
+                raise ValueError("Use execute_bi_plan for a deferred BI source.")
+            if supports_list_export() and name in LIST_ARGUMENTS:
+                field = LIST_ARGUMENTS[name]
+                handle = resolved_arguments.get(field)
+                if isinstance(handle, str):
+                    values = self._handle_store.get(handle)
+                    if not isinstance(values, list):
+                        raise ValueError("Pass a valid list handle from the current universe.")
+                    resolved_arguments[field] = values
 
             # Remap data_label* → data* for underlying tool functions
             resolved_arguments = {
                 _DATA_LABEL_RENAMES.get(k, k): v
                 for k, v in resolved_arguments.items()
             }
+            include_all_values = name == "retrieve_data" and resolved_arguments.pop("include_all_values", False)
 
             # Check that required data argument is present (LLM may omit data_label)
             input_model = self.tool_input_models.get(name)
@@ -469,7 +683,12 @@ class LiveMCPServer(ABC):
                 return [TextContent(type="text", text=json.dumps({"error": error_msg}))]
 
             # Validate key_name against the resolved source data (not always active_data)
-            if "key_name" in resolved_arguments:
+            count_rows = (
+                name == "aggregate_data"
+                and resolved_arguments.get("aggregation_operation") == "count"
+                and resolved_arguments.get("key_name") == ""
+            )
+            if "key_name" in resolved_arguments and not count_rows:
                 key_name = resolved_arguments["key_name"]
                 source_data = (
                     resolved_arguments.get("data")
@@ -516,10 +735,51 @@ class LiveMCPServer(ABC):
             # Data-table results: store server-side and return compact peek over MCP
             if isinstance(result, dict):
                 handle = self._store_handle(name, result)
+                parent = arguments.get("data_label")
+                if self._local_split and isinstance(parent, str) and parent in self._handle_store:
+                    provenance = {"parent": parent, "handle": handle, "operation": name}
+                    for field in ("key_name", "condition", "value"):
+                        if field in arguments:
+                            provenance[field] = arguments[field]
+                    self._handle_provenance[handle] = provenance
                 peek = self._make_data_peek(handle, result)
+                if name == "retrieve_data" and (include_all_values or peek["num_records"] <= 50):
+                    values = {column["name"]: result[column["name"]] for column in peek["key_details"]}
+                    response_limit = 512 * 1024 if include_all_values else 8192
+                    if len(json.dumps(values)) <= response_limit:
+                        peek["values"] = values
+                is_equality_filter = name == "select_data_equal_to" or (
+                    name == "filter_data" and resolved_arguments.get("condition") == "equal_to"
+                )
+                value = resolved_arguments.get("value")
+                source = resolved_arguments.get("data")
+                if (
+                    is_equality_filter and peek["num_records"] == 0
+                    and isinstance(value, str) and isinstance(source, dict)
+                ):
+                    key = resolved_arguments.get("key_name")
+                    folded_value = value.casefold()
+                    matches = {
+                        entry for entry in source.get(key, [])
+                        if isinstance(entry, str) and entry.casefold() == folded_value
+                    }
+                    if len(matches) == 1:
+                        peek["suggested_filter_value"] = matches.pop()
                 return [TextContent(type="text", text=json.dumps(peek))]
 
-            # Scalar / array results: pass through directly (they are small)
+            if supports_list_export() and isinstance(result, list):
+                # Cap array payloads while preserving the full ordered result for further tools.
+                if len(result) > 50 or len(json.dumps(result)) > 8192:
+                    handle = self._store_handle(name, result)
+                    preview = json.dumps(result[:3], ensure_ascii=False)
+                    summary = {
+                        "list_handle": handle,
+                        "num_records": len(result),
+                        "preview": result[:3] if len(preview) <= 1024 else [],
+                    }
+                    return [TextContent(type="text", text=json.dumps(summary))]
+
+            # Small arrays and scalar results pass through directly.
             if hasattr(result, "model_dump_json"):
                 result_text = result.model_dump_json()
             elif isinstance(result, (list,)):
@@ -775,22 +1035,15 @@ class RouterMCPServer(LiveMCPServer):
         _ = universe_id  # Unused but required by abstract method signature
         if self._active_server_type == "selection":
             self._regenerate_getters()
-            # Register getter names so list_tools exposes them.
-            # tool_input_models may not exist yet on the initial __init__ call
-            # (before _build_tool_metadata runs); skip in that case.
-            if hasattr(self, 'tool_input_models'):
-                for name in self.selection_tools.tools:
-                    if name not in self.tool_input_models:
-                        self.tool_input_models[name] = GetterInput
+            for name in self.selection_tools.tools:
+                self.tool_input_models.setdefault(name, GetterInput)
         else:
             # Remove any dynamic getter entries from a prior selection switch.
-            # Nothing to clean on the initial call before _build_tool_metadata runs.
-            if hasattr(self, 'tool_input_models'):
-                getter_names = [
-                    n for n, m in self.tool_input_models.items() if m is GetterInput
-                ]
-                for name in getter_names:
-                    del self.tool_input_models[name]
+            getter_names = [
+                name for name, model in self.tool_input_models.items() if model is GetterInput
+            ]
+            for name in getter_names:
+                del self.tool_input_models[name]
 
     def _extract_schema_from_active_data(self, active_data: dict) -> list[dict]:
         """Extract key_names_and_descriptions from active_data."""

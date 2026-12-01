@@ -1,9 +1,15 @@
 
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union, Mapping, Literal
-from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
+from pydantic import BaseModel, ConfigDict, Field, InstanceOf, RootModel, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from environment.m3.python_tools.tools.dtype_utils import DTYPE_METADATA_KEY
+from .sql_tools import JoinedColumn
+
+
+# Compact columns are server-side values resolved from a table handle.
+TableColumn = Union[SkipJsonSchema[InstanceOf[JoinedColumn]], List[Any]]
 
 
 class StripDtypeMetadataMixin(BaseModel):
@@ -31,7 +37,7 @@ class RetrieveDataInput(StripDtypeMetadataMixin):
         },
     )
     # Fields
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Data object to select from. ")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Data object to select from. ")
     key_name: Union[str, List[str]] = Field(..., description="The key or keys to retrieve the values of from the specified data path. ")
     distinct: bool = Field(False, description="whether to return only distinct values")
     limit: int = Field(-1, description="only return the first 'limit' elements, (-1) indicates no limit on number of returned items")
@@ -47,7 +53,7 @@ class RetrieveDataResult(BaseModel):
         },
     )
 
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Retrieved data table in dictionary format")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Retrieved data table in dictionary format")
 
 
 
@@ -84,7 +90,7 @@ class FilterDataInput(StripDtypeMetadataMixin):
         },
     )
     # Fields
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Data object to be filtered. ")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Data object to be filtered. ")
     key_name: str = Field(..., description="The key on which the filter will be applied.")
     value: Union[str, float, int, None] = Field(..., description="The value to compare against in the filtering operation.")
     condition: FilterCondition = Field(..., description=(
@@ -111,7 +117,7 @@ class FilterDataResult(BaseModel):
         },
     )
 
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Filtered data table in dictionary format")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Filtered data table in dictionary format")
 
 
 
@@ -138,7 +144,7 @@ class TransformDataInput(StripDtypeMetadataMixin):
         },
     )
     # Fields
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Data object to be transformed. ")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Data object to be transformed. ")
     key_name: str = Field(..., description="The key specifying which values the transformation will be applied to.")
     operation_type: TransformOperation = Field(..., description=(
         "Type of transformation to apply. \n\n"
@@ -162,7 +168,7 @@ class TransformDataResult(BaseModel):
         },
     )
 
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Transformed data table in dictionary format")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Transformed data table in dictionary format")
 
 
 
@@ -176,7 +182,7 @@ class SortDataInput(StripDtypeMetadataMixin):
         },
     )
     # Fields
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Data object to be sorted. ")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Data object to be sorted. ")
     key_name: str = Field(
         default='',
         description="The key on which the sort will be applied. Not required if ranking_array is provided."
@@ -212,7 +218,7 @@ class SortDataResult(BaseModel):
         },
     )
 
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Sorted data table in dictionary format")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Sorted data table in dictionary format")
 
 
 
@@ -240,7 +246,7 @@ class AggregateDataInput(StripDtypeMetadataMixin):
         },
     )
     # Fields
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Data object to be aggregated. ")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Data object to be aggregated. ")
     key_name: str = Field("", description="The key on which the aggregation will be applied.")
     aggregation_operation: AggregationOperation = Field(..., description=(
         "Aggregation operation to perform. Available operations: min, max, sum, mean, count, std, argmin, argmax"),
@@ -269,8 +275,8 @@ class ConcatenateDataInput(StripDtypeMetadataMixin):
         },
     )
     # Fields
-    data_1: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="First data object to be concatenated. ")
-    data_2: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Second data object to be concatenated. ")
+    data_1: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="First data object to be concatenated. ")
+    data_2: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Second data object to be concatenated. ")
 
 
 class ConcatenateDataResult(BaseModel):
@@ -282,7 +288,7 @@ class ConcatenateDataResult(BaseModel):
         },
     )
 
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Concatenated data table in dictionary format")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Concatenated data table in dictionary format")
 
 
 
@@ -566,7 +572,7 @@ class GetterInput(StripDtypeMetadataMixin):
         },
     )
 
-    data: Mapping[str, List[Any]] = Field(
+    data: Mapping[str, TableColumn] = Field(
         ...,
         description="Table data containing key_name to retrieve. Each key_name has an associated list of values."
     )
@@ -604,7 +610,7 @@ class TruncateInput(StripDtypeMetadataMixin):
         },
     )
 
-    truncate_array: Union[Mapping[str, List[Any]], List[Any]] = Field(
+    truncate_array: Union[Mapping[str, TableColumn], List[Any]] = Field(
         ...,
         description="A list-like object or table to truncate."
     )
@@ -628,7 +634,7 @@ class TruncateResult(BaseModel):
         },
     )
 
-    data: Union[Mapping[str, List[Any]], List[Any]] = Field(..., description="Truncated data (table or list)")
+    data: Union[Mapping[str, TableColumn], List[Any]] = Field(..., description="Truncated data (table or list)")
 
 
 # transform_data_to_substring
@@ -645,7 +651,7 @@ class TransformDataToSubstringInput(StripDtypeMetadataMixin):
         },
     )
 
-    data: Mapping[str, List[Any]] = Field(
+    data: Mapping[str, TableColumn] = Field(
         ...,
         description="Table containing the data to be transformed."
     )
@@ -676,7 +682,7 @@ class TransformDataToSubstringResult(BaseModel):
         },
     )
 
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Table with transformed substring values")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Table with transformed substring values")
 
 
 # transform_data_to_absolute_value
@@ -693,7 +699,7 @@ class TransformDataToAbsoluteValueInput(StripDtypeMetadataMixin):
         },
     )
 
-    data: Mapping[str, List[Any]] = Field(
+    data: Mapping[str, TableColumn] = Field(
         ...,
         description="Table containing the data to be transformed."
     )
@@ -716,7 +722,7 @@ class TransformDataToAbsoluteValueResult(BaseModel):
         },
     )
 
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Table with transformed absolute values")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Table with transformed absolute values")
 
 
 # transform_data_to_datetime_part
@@ -733,7 +739,7 @@ class TransformDataToDatetimePartInput(StripDtypeMetadataMixin):
         },
     )
 
-    data: Mapping[str, List[Any]] = Field(
+    data: Mapping[str, TableColumn] = Field(
         ...,
         description="Table containing the data to be transformed."
     )
@@ -760,7 +766,7 @@ class TransformDataToDatetimePartResult(BaseModel):
         },
     )
 
-    data: Mapping[str, Union[List[Any], Dict[str, str]]] = Field(..., description="Table with transformed datetime parts")
+    data: Mapping[str, Union[TableColumn, Dict[str, str]]] = Field(..., description="Table with transformed datetime parts")
 
 
 # ============================================================================

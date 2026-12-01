@@ -8,8 +8,9 @@ from typing_extensions import Literal
 import numpy as np
 import pandas as pd
 
-from .sql_tools import get_best_key
+from .sql_tools import JoinedColumn, get_best_key, take_joined_rows
 from .dtype_utils import (
+    DTYPE_METADATA_KEY,
     create_dataframe_with_metadata,
     preserve_dtypes_in_dict,
     extract_dtype_metadata,
@@ -27,6 +28,13 @@ def group_data_by(data: dict, key_name: str) -> dict:
 
     # Extract and preserve dtype metadata
     original_dtypes = extract_dtype_metadata(data)
+    if isinstance(data[key_name], JoinedColumn):
+        column = create_dataframe_with_metadata({
+            key_name: list(data[key_name]),
+            DTYPE_METADATA_KEY: {key_name: original_dtypes[key_name]} if original_dtypes else {},
+        })[key_name]
+        return {value: take_joined_rows(data, (column == value).to_numpy().nonzero()[0])
+                for value in set(data[key_name])}
     df = create_dataframe_with_metadata(data)
     grouped_keys = list(set(data[key_name]))
     grouped_data = {}
@@ -105,10 +113,12 @@ def aggregate_data(data: Union[dict, list], aggregation_operation: AGGREGATION_O
 
     else:
         key_name = get_best_key(list(data.keys()), key_name)
-        assert isinstance(data[key_name], list)
+        assert isinstance(data[key_name], (list, JoinedColumn))
+        if aggregation_operation == 'count' and not data[key_name]:
+            return 0
         assert len(data[key_name]) > 0, "Empty data can't be aggregated. "
 
-        return aggregate_data(data[key_name], aggregation_operation, key_name=key_name, distinct=distinct, limit=limit)
+        return aggregate_list(data[key_name], agg_operation, distinct=distinct, limit=limit)
     # TODO: implement aggregate for groups
     # else:
     #     groups = list(data.keys())
@@ -201,18 +211,19 @@ def transform_data_to_datetime_part(data: dict, key_name: str, datetime_pattern:
             key_name (str): name of string valued key to transform
             datetime_pattern (str): ISO datetime pattern to extract
         Returns:
-            dict: original table (dict) with the specified key values transformed to the specified datetime pattern
+            dict: a new table with the specified column transformed
     """
     key_name = get_best_key(list(data.keys()), key_name)
-    data[key_name] = [datetime_extraction(val, datetime_pattern) for val in data[key_name]]
+    transformed = dict(data)
+    transformed[key_name] = [datetime_extraction(val, datetime_pattern) for val in data[key_name]]
 
     # Update dtype metadata if present - datetime extraction produces integers
     dtypes = extract_dtype_metadata(data)
     if dtypes is not None and key_name in dtypes:
         # Year/month/day extraction produces integer values
-        data['_dtypes'][key_name] = 'int64'
+        transformed['_dtypes'] = {**dtypes, key_name: 'int64'}
 
-    return data
+    return transformed
 
 
 
@@ -312,44 +323,65 @@ def filter_data(data: Mapping[str, list[Any]], key_name: str, value: str, condit
     """
     key_name = get_best_key(list(data.keys()), key_name)
     # Deal with str to int comparisons
+    if not data[key_name]:
+        return data
     if type(data[key_name][0]) == str and type(value) == int:
         value = str(value)
 
     # Extract and preserve dtype metadata
     original_dtypes = extract_dtype_metadata(data)
-    df = create_dataframe_with_metadata(data)
+    frame = None
+    compact = any(isinstance(column, JoinedColumn) for column in data.values())
+    if not compact and len(data[key_name]) * len(data) < 5_000_000:
+        frame = create_dataframe_with_metadata(data)
+        column = frame[key_name]
+    else:
+        # A filter only needs the predicate column to find row indices.
+        # Leave every other column in its original representation.
+        predicate_data = {key_name: list(data[key_name]) if isinstance(data[key_name], JoinedColumn) else data[key_name]}
+        if original_dtypes and key_name in original_dtypes:
+            predicate_data[DTYPE_METADATA_KEY] = {key_name: original_dtypes[key_name]}
+        column = create_dataframe_with_metadata(predicate_data)[key_name]
     
-    if isinstance(value, str) and df[key_name].dtype == float:
+    if isinstance(value, str) and column.dtype == float:
         value = float(value)
-    elif isinstance(value, str) and df[key_name].dtype == int:
+    elif isinstance(value, str) and column.dtype == int:
         value = int(value)
-    elif isinstance(value, float) and df[key_name].dtype == int:
+    elif isinstance(value, float) and column.dtype == int:
         value = int(value)
     if condition == 'equal_to':
         if value is None:
-            df = df[pd.isna(df[key_name])]
+            mask = pd.isna(column)
         else:
-            df = df[df[key_name] == value]
+            mask = column == value
     elif condition == 'not_equal_to':
         if value is None:
-            df = df[pd.notna(df[key_name])]
+            mask = pd.notna(column)
         else:
-            df = df[df[key_name] != value]
+            mask = column != value
     elif condition == 'greater_than':
-        df = df[(df[key_name].notna()) & (df[key_name] > value)]
+        mask = (column.notna()) & (column > value)
     elif condition == 'less_than':
-        df = df[(df[key_name].notna()) & (df[key_name] < value)]
+        mask = (column.notna()) & (column < value)
     elif condition == 'greater_than_equal_to':
-        df = df[(df[key_name].notna()) & (df[key_name] >= value)]
+        mask = (column.notna()) & (column >= value)
     elif condition == 'less_than_equal_to':
-        df = df[(df[key_name].notna()) & (df[key_name] <= value)]
+        mask = (column.notna()) & (column <= value)
     elif condition == 'contains':
-        df = df[df[key_name].str.contains(value, case=False, na=False)]
+        mask = column.str.contains(value, case=False, na=False)
     elif condition == 'like':
         pattern = _process_pattern_to_regex(value)
-        df = df[df[key_name].apply(lambda x: compare_like_pattern(pattern, x))]
+        mask = column.apply(lambda x: compare_like_pattern(pattern, x))
 
-    return preserve_dtypes_in_dict(df, original_dtypes)
+    if frame is not None:
+        return preserve_dtypes_in_dict(frame[mask], original_dtypes)
+    indices = mask.to_numpy(dtype=bool, na_value=False).nonzero()[0]
+    if compact:
+        return take_joined_rows(data, indices)
+    result = {key: [values[i] for i in indices] for key, values in data.items() if key != DTYPE_METADATA_KEY}
+    if original_dtypes is not None:
+        result[DTYPE_METADATA_KEY] = original_dtypes.copy()
+    return result
 
 def _process_pattern_to_regex(pattern: str) -> str:
     pattern = pattern.replace('%', '.*')
@@ -427,6 +459,17 @@ def sort_data(
 
     # Extract and preserve dtype metadata
     original_dtypes = extract_dtype_metadata(data)
+    if any(isinstance(column, JoinedColumn) for column in data.values()):
+        if ranking_array is None:
+            sort_key = get_best_key(list(data.keys()), key_name)
+            assert len(data[sort_key]) > 0, "Empty data can't be sorted. "
+            values = data[sort_key]
+            dtypes = {sort_key: original_dtypes[sort_key]} if original_dtypes and sort_key in original_dtypes else {}
+        else:
+            sort_key, values, dtypes = "__temp_ranking__", ranking_array, {}
+        frame = create_dataframe_with_metadata({sort_key: list(values), DTYPE_METADATA_KEY: dtypes})
+        indices = frame[sort_key].sort_values(ascending=ascending, kind="stable").index
+        return take_joined_rows(data, indices)
     df = create_dataframe_with_metadata(data)
 
     # Determine sort key
@@ -596,7 +639,7 @@ def truncate(truncate_array, n: int) -> Union[dict, list]:
 
 
 def compare_like_pattern(pattern: str, comparison_value: str) -> bool:
-    if isinstance(comparison_value, float) and np.isnan(comparison_value):
+    if not isinstance(comparison_value, str):
         return False
 
     # Compile and use the regex to match the string

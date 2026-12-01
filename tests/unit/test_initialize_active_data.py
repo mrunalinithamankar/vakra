@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from apis.m3.python_tools.tools.sql_tools import initialize_active_data
-from apis.m3.python_tools.tools.dtype_utils import DTYPE_METADATA_KEY
+from environment.m3.python_tools.tools.sql_tools import initialize_active_data
+from environment.m3.python_tools.tools.dtype_utils import DTYPE_METADATA_KEY
 
 _PROJECT_ROOT = Path(__file__).parent.parent.parent
 _DATA_DB = _PROJECT_ROOT / "data" / "db"
@@ -312,3 +312,93 @@ class TestOlympics:
         assert "medal_id" in keys
         assert "medal_medal_name" in keys
         assert len(result["medal_medal_name"]) > 0
+
+
+def test_chunked_join_matches_pandas_across_batch_boundaries(tmp_path):
+    import pandas as pd
+    from environment.m3.python_tools.tools.sql_tools import _read_join_columns
+    from environment.m3.python_tools.tools.dtype_utils import preserve_dtypes_in_dict
+
+    with sqlite3.connect(tmp_path / "chunked.sqlite") as db:
+        db.executescript("""
+            CREATE TABLE lefts (id, label);
+            CREATE TABLE rights (id, measure);
+            INSERT INTO lefts VALUES (1, 'α'), (1, 'α'), (2, '<i>null</i>'), (NULL, 'unmatched');
+        """)
+        db.executemany("INSERT INTO rights VALUES (?, ?)",
+                       [(1, n) for n in range(4200)] + [(2, None), (2, 3.5), (None, 7)])
+        query = "SELECT label, measure FROM lefts JOIN rights USING (id)"
+        expected = preserve_dtypes_in_dict(pd.read_sql_query(query, db))
+        actual = _read_join_columns(db.cursor(), query)
+    assert actual["_dtypes"] == expected["_dtypes"]
+    assert actual["label"] == expected["label"]
+    pd.testing.assert_series_equal(pd.Series(actual["measure"]), pd.Series(expected["measure"]))
+    assert actual["label"][0] is actual["label"][1]
+
+
+def test_indexed_wide_join_preserves_rows_and_tool_operations(tmp_path, monkeypatch):
+    from environment.m3.python_tools.tools import sql_tools
+    from environment.m3.python_tools.tools.tool_registry import SelectionTools, SlotFillingTools
+
+    monkeypatch.setattr(sql_tools, "INDEXED_JOIN_MIN_ROWS", 1)
+    path = str(tmp_path / "joined.sqlite")
+    extra = ", ".join(f"field_{i}" for i in range(45))
+    with sqlite3.connect(path) as db:
+        db.executescript(f"""
+            CREATE TABLE parent (key, label, {extra});
+            CREATE TABLE child (key, score);
+            INSERT INTO parent (key, label) VALUES (1, 'β'), (1, 'β'), (NULL, 'ignored');
+            INSERT INTO child VALUES (1, 9), (1, NULL), (1, 3), (NULL, 12);
+        """)
+    conditions = [["p.key", "c.key", "INNER"]]
+    tables = {
+        "p": {"original_table_name": "parent", "modified_table_name": "item"},
+        "c": {"original_table_name": "child", "modified_table_name": "period"},
+    }
+    compact = initialize_active_data(conditions, tables, path)
+    assert isinstance(compact["item_label"], sql_tools.JoinedColumn)
+    monkeypatch.setattr(sql_tools, "INDEXED_JOIN_MIN_ROWS", 500_000)
+    eager = initialize_active_data(conditions, tables, path)
+    assert list(compact) == list(eager)
+    assert compact["_dtypes"] == eager["_dtypes"]
+    assert list(compact["item_label"]) == eager["item_label"] == ["β"] * 6
+    assert [str(v) for v in compact["period_score"]] == [str(v) for v in eager["period_score"]]
+    for tool_class, filter_name, options in (
+        (SelectionTools, "select_data_greater_than", {}),
+        (SlotFillingTools, "filter_data", {"condition": "greater_than"}),
+    ):
+        tools = tool_class(use_io_wrappers=False).tools
+        result = tools[filter_name](data=compact, key_name="period_score", value=4, **options)
+        assert isinstance(result["item_label"], sql_tools.JoinedColumn)
+        assert list(result["item_label"]) == ["β", "β"]
+        assert list(result["period_score"]) == [9.0, 9.0]
+    assert len(compact["item_label"]) == 6
+
+
+def test_packed_join_retains_scan_values_and_null_distinct_behavior(tmp_path, monkeypatch):
+    from environment.m3.python_tools.tools import sql_tools
+    from environment.m3.python_tools.tools.tool_registry import SelectionTools
+
+    path = str(tmp_path / "packed.sqlite")
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE pairs (event, app);
+            CREATE TABLE events (event, metric);
+            INSERT INTO pairs VALUES (2, 5), (2, 6), (1, 5), (3, 2), (NULL, 9);
+            INSERT INTO events VALUES (1, 4), (2, NULL), (3, 3.5), (NULL, 7);
+        """)
+    aliases = {k: {"original_table_name": v, "modified_table_name": v}
+               for k, v in (("a", "pairs"), ("e", "events"))}
+    conditions = [["a.event", "e.event", "INNER"]]
+    eager = initialize_active_data(conditions, aliases, path)
+    monkeypatch.setattr(sql_tools, "PACKED_JOIN_MIN_ROWS", 1)
+    packed = initialize_active_data(conditions, aliases, path)
+    assert isinstance(packed["pairs_app"], sql_tools.JoinedColumn)
+    assert packed["_dtypes"] == eager["_dtypes"]
+    for key in packed.keys() - {DTYPE_METADATA_KEY}:
+        assert list(map(str, packed[key])) == list(map(str, eager[key]))
+    tools = SelectionTools(use_io_wrappers=False).tools
+    for data in (eager, packed):
+        selected = tools["select_data_equal_to"](data=data, key_name="pairs_event", value=2)
+        assert list(selected["pairs_app"]) == [5, 6]
+        assert tools["compute_data_count"](data=data, key_name="events_metric", distinct=True) == 4
